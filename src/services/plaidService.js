@@ -308,8 +308,9 @@ export class PlaidService {
       potentialRelatedTransactions: []
     }));
 
-    // Remove duplicates by transaction_id
-    const uniqueTransactions = this.findUniqueTransactions(outgoingTransactions);
+    // Remove duplicates by transaction_id - this was breaking the algorithm
+    // const uniqueTransactions = this.findUniqueTransactions(outgoingTransactions);
+    const uniqueTransactions = outgoingTransactions;
     console.log(`📋 Found ${uniqueTransactions.length} unique transactions`);
 
     // Populate buckets
