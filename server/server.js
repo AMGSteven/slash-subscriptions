@@ -225,7 +225,17 @@ app.post('/api/auth/logout', authenticateToken, (req, res) => {
 // Create link token (requires authentication)
 app.post('/api/plaid/create-link-token', authenticateToken, async (req, res) => {
   try {
-    const userId = req.user.id; // Use authenticated user ID
+    // Validate that user is properly set by auth middleware
+    if (!req.user || !req.user.id) {
+      console.error('❌ Plaid Link Token Error - req.user not properly set:', req.user);
+      return res.status(500).json({
+        error: 'Authentication error',
+        message: 'User authentication failed - please try logging in again'
+      });
+    }
+
+    const userId = String(req.user.id); // Convert to string as required by Plaid
+    console.log('🔗 Creating Plaid link token for user:', { userId, email: req.user.email });
 
     const configs = {
       user: {

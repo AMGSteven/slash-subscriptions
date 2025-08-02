@@ -39,9 +39,14 @@ function authenticateToken(req, res, next) {
     });
   }
 
+  console.log('🔍 Auth Debug - Decoded JWT:', { userId: decoded.userId, type: typeof decoded.userId });
+
   // Get user from database
   const user = User.findById(decoded.userId);
+  console.log('🔍 Auth Debug - User lookup result:', user ? { id: user.id, email: user.email } : 'null');
+  
   if (!user) {
+    console.error('❌ User not found in database for ID:', decoded.userId);
     return res.status(404).json({ 
       error: 'User not found',
       message: 'The authenticated user no longer exists'
@@ -49,6 +54,7 @@ function authenticateToken(req, res, next) {
   }
 
   req.user = user;
+  console.log('✅ Auth Success - User set on request:', { id: req.user.id, email: req.user.email });
   next();
 }
 
