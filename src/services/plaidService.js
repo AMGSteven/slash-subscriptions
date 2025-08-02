@@ -235,272 +235,257 @@ export class PlaidService {
   }
 
   // Analyze transactions to identify subscriptions
-  async analyzeSubscriptions(accessToken, monthsBack = 6) {
+  async analyzeSubscriptions(accessToken, monthsBack = 3) {
     const startTime = Date.now();
     try {
-      console.log(`📊 Starting subscription analysis for ${monthsBack} months of data...`);
+      console.log(`📊 Starting bucket-based subscription analysis...`);
 
-      // Get all accounts first to ensure we're fetching from ALL accounts
-      console.log('🏦 First, let\'s get all available accounts...');
+      // Get all accounts and transactions
       const accountsResponse = await this.getAccounts(accessToken);
       const allAccountIds = accountsResponse.map(account => account.account_id);
-      console.log(`🏦 Found ${allAccountIds.length} accounts: ${allAccountIds.join(', ')}`);
+      console.log(`🏦 Found ${allAccountIds.length} accounts`);
 
       const endDate = new Date();
       const startDate = new Date();
       startDate.setMonth(startDate.getMonth() - monthsBack);
 
-      console.log(`📅 Date range: ${startDate.toISOString().split('T')[0]} to ${endDate.toISOString().split('T')[0]}`);
-      console.log(`🎯 Will fetch from ALL ${allAccountIds.length} accounts to maximize transaction count`);
-
-      console.log(`📅 Fetching transactions from ${startDate.toISOString().split('T')[0]} to ${endDate.toISOString().split('T')[0]}`);
-      const fetchStart = Date.now();
-
       const transactions = await this.getTransactions(
         accessToken,
         startDate.toISOString().split('T')[0],
         endDate.toISOString().split('T')[0],
-        allAccountIds  // Pass ALL account IDs to maximize transaction fetch
+        allAccountIds
       );
 
-      const fetchTime = ((Date.now() - fetchStart) / 1000).toFixed(1);
-      console.log(`✅ Fetched ${transactions.length} transactions in ${fetchTime}s`);
+      console.log(`✅ Fetched ${transactions.length} transactions`);
 
-      const filterStart = Date.now();
-      console.log(`🔍 Filtering outgoing transactions...`);
+      // Filter for recurring payments using bucket-based algorithm
+      const subscriptions = this.filterForRecurringPayments(transactions, endDate);
 
-      // Debug: Show breakdown of transaction amounts
-      const positiveTransactions = transactions.filter(t => t.amount > 0);
-      const negativeTransactions = transactions.filter(t => t.amount < 0);
-      const zeroTransactions = transactions.filter(t => t.amount === 0);
-
-      console.log('📊 Transaction amount breakdown (PLAID LOGIC):');
-      console.log(`  💸 Positive amounts (OUTGOING payments): ${positiveTransactions.length}`);
-      console.log(`  💰 Negative amounts (INCOMING money): ${negativeTransactions.length}`);
-      console.log(`  ⚪ Zero amounts: ${zeroTransactions.length}`);
-
-      // Show sample of each type
-      if (positiveTransactions.length > 0) {
-        console.log(`  Sample positive transaction:`, {
-          name: positiveTransactions[0].name,
-          amount: positiveTransactions[0].amount,
-          merchantName: positiveTransactions[0].merchantName
-        });
-      }
-      if (negativeTransactions.length > 0) {
-        console.log(`  Sample negative transaction:`, {
-          name: negativeTransactions[0].name,
-          amount: negativeTransactions[0].amount,
-          merchantName: negativeTransactions[0].merchantName
-        });
-      }
-
-      // Filter to only outgoing payments (debits) with enhanced rejection logic
-      // CRITICAL FIX: In Plaid, POSITIVE amounts = money leaving account (outgoing payments)
-      const outgoingTransactions = transactions.filter(transaction => {
-        const isOutgoing = transaction.amount > 0;
-        if (!isOutgoing) return false;
-
-        // Apply enhanced rejection filters
-        const rejectionResult = this.shouldRejectTransaction(transaction);
-        if (rejectionResult.reject) {
-          console.log(`🚫 Rejected transaction: ${transaction.name} - ${rejectionResult.reason}`);
-          return false;
-        }
-
-        // Additional legacy filters for incoming payments
-        const name = (transaction.merchantName || transaction.name || '').toLowerCase();
-        const incomingKeywords = [
-          'deposit', 'payroll', 'salary', 'wage', 'refund', 'return',
-          'cashback', 'reward', 'rebate', 'credit', 'adjustment',
-          'transfer from', 'zelle received', 'venmo payment from'
-        ];
-
-        const isIncomingPayment = incomingKeywords.some(keyword => name.includes(keyword));
-        return !isIncomingPayment;
-      });
-
-      const filterTime = ((Date.now() - filterStart) / 1000).toFixed(1);
-      console.log(`💰 Filtered to ${outgoingTransactions.length} outgoing transactions from ${transactions.length} total in ${filterTime}s`);
-
-      const groupStart = Date.now();
-      console.log(`🔍 Grouping transactions by merchant to detect patterns...`);
-
-      // Group outgoing transactions by merchant/name using enhanced normalization
-      const merchantGroups = {};
-
-      outgoingTransactions.forEach(transaction => {
-        const key = transaction.merchantName || transaction.name;
-        const normalizedKey = this.normalizeMerchant(key);
-
-        if (!merchantGroups[normalizedKey]) {
-          merchantGroups[normalizedKey] = {
-            originalName: key,
-            normalizedName: normalizedKey,
-            transactions: []
-          };
-        }
-        merchantGroups[normalizedKey].transactions.push(transaction);
-      });
-
-      console.log(`🔍 Analyzing ${Object.keys(merchantGroups).length} merchant groups for subscription patterns...`);
-
-      // Analyze each merchant group for subscription-like patterns
-      const potentialSubscriptions = [];
-
-      Object.entries(merchantGroups).forEach(([normalizedKey, group]) => {
-        const { originalName, normalizedName, transactions } = group;
-
-        // Skip if less than 2 transactions (can't determine pattern)
-        if (transactions.length < 2) {
-          console.log(`⚠️  Skipping ${originalName}: Only ${transactions.length} transaction(s)`);
-          return;
-        }
-
-        // Analyze transaction patterns - use absolute values since amounts are negative
-        const amounts = transactions.map(t => Math.abs(t.amount));
-        const dates = transactions.map(t => new Date(t.date)).sort((a, b) => a - b); // Sort chronologically
-
-        // Check amount consistency (subscription amounts should be relatively consistent)
-        const avgAmount = amounts.reduce((sum, amt) => sum + amt, 0) / amounts.length;
-        const amountVariance = amounts.reduce((sum, amt) => sum + Math.pow(amt - avgAmount, 2), 0) / amounts.length;
-        const amountStdDev = Math.sqrt(amountVariance);
-        const amountConsistency = 1 - (amountStdDev / avgAmount); // Higher = more consistent
-
-        // Check timing consistency (subscriptions should have regular intervals)
-        const intervals = [];
-        for (let i = 1; i < dates.length; i++) {
-          const daysDiff = (dates[i] - dates[i-1]) / (1000 * 60 * 60 * 24);
-          intervals.push(daysDiff);
-        }
-
-        const avgInterval = intervals.reduce((sum, interval) => sum + interval, 0) / intervals.length;
-        const intervalVariance = intervals.reduce((sum, interval) => sum + Math.pow(interval - avgInterval, 2), 0) / intervals.length;
-        const intervalStdDev = Math.sqrt(intervalVariance);
-        const timingConsistency = Math.max(0, 1 - (intervalStdDev / avgInterval)); // Higher = more consistent
-
-        // Enhanced subscription likelihood scoring
-        let subscriptionScore = 0;
-        const scoreBreakdown = {};
-
-        // 1. Merchant Intelligence (0-12 points)
-        const merchantIntelligence = this.isKnownSubscriptionService(originalName);
-        subscriptionScore += merchantIntelligence.score;
-        scoreBreakdown.merchantScore = merchantIntelligence.score;
-        scoreBreakdown.merchantReason = merchantIntelligence.reason;
-
-        // 2. Enhanced interval detection with multi-pattern support (0-16 points)
-        let intervalScore = 0;
-        let detectedInterval = 'unknown';
-
-        const INTERVAL_PATTERNS = [
-          { name: 'weekly', days: 7, tolerance: 2, score: 8, minOccurrences: 3 },
-          { name: 'bi-weekly', days: 14, tolerance: 2, score: 4, minOccurrences: 3 },
-          { name: 'monthly', days: 30, tolerance: 5, score: 8, minOccurrences: 2 },
-          { name: 'bi-monthly', days: 60, tolerance: 7, score: 4, minOccurrences: 2 },
-          { name: 'quarterly', days: 90, tolerance: 5, score: 6, minOccurrences: 2 },
-          { name: 'semi-annual', days: 180, tolerance: 10, score: 6, minOccurrences: 2 },
-          { name: 'annual', days: 365, tolerance: 15, score: 6, minOccurrences: 2 }
-        ];
-
-        for (const pattern of INTERVAL_PATTERNS) {
-          if (transactions.length >= pattern.minOccurrences &&
-              avgInterval >= (pattern.days - pattern.tolerance) &&
-              avgInterval <= (pattern.days + pattern.tolerance)) {
-            intervalScore = pattern.score;
-            detectedInterval = pattern.name;
-            // Bonus points for multiple occurrences beyond minimum
-            intervalScore += Math.min(8, (transactions.length - pattern.minOccurrences) * 2);
-            break;
-          }
-        }
-
-        subscriptionScore += intervalScore;
-        scoreBreakdown.intervalScore = intervalScore;
-        scoreBreakdown.detectedInterval = detectedInterval;
-
-        // 3. Amount stability (0-8 points)
-        let amountScore = 0;
-        const coefficientOfVariation = amountStdDev / avgAmount;
-        if (coefficientOfVariation < 0.05) amountScore = 8; // Perfect stability
-        else if (coefficientOfVariation < 0.15) amountScore = 5; // Good stability
-        else if (coefficientOfVariation < 0.30) amountScore = 2; // Moderate stability
-
-        subscriptionScore += amountScore;
-        scoreBreakdown.amountScore = amountScore;
-
-        // 4. Timing consistency (0-10 points)
-        const timingScore = Math.min(10, timingConsistency * 10);
-        subscriptionScore += timingScore;
-        scoreBreakdown.timingScore = timingScore;
-
-        // Enhanced confidence levels based on new scoring system
-        const CONFIDENCE_LEVELS = {
-          HIGH: 25,      // Very confident subscription
-          MEDIUM: 18,    // Likely subscription
-          LOW: 12,       // Possible subscription
-          NONE: 0        // Not a subscription
-        };
-
-        let confidence = 'NONE';
-        if (subscriptionScore >= CONFIDENCE_LEVELS.HIGH) confidence = 'HIGH';
-        else if (subscriptionScore >= CONFIDENCE_LEVELS.MEDIUM) confidence = 'MEDIUM';
-        else if (subscriptionScore >= CONFIDENCE_LEVELS.LOW) confidence = 'LOW';
-
-        console.log(`📊 ${originalName}: Score=${subscriptionScore.toFixed(1)} (${confidence}), Merchant=${scoreBreakdown.merchantScore}, Interval=${scoreBreakdown.intervalScore} (${detectedInterval}), Amount=${scoreBreakdown.amountScore}, Timing=${scoreBreakdown.timingScore}`);
-
-        if (subscriptionScore >= CONFIDENCE_LEVELS.LOW) {
-          // Use detected interval instead of calculating from average
-          const frequency = detectedInterval !== 'unknown' ? detectedInterval : 'monthly';
-
-          // Calculate next charge date
-          const lastDate = dates[dates.length - 1]; // Most recent transaction
-          const nextCharge = new Date(lastDate.getTime() + (avgInterval * 24 * 60 * 60 * 1000));
-
-          potentialSubscriptions.push({
-            id: `plaid-${normalizedKey}`,
-            name: originalName,
-            merchantName: originalName,
-            amount: avgAmount,
-            frequency: frequency,
-            nextCharge: nextCharge.toISOString(),
-            category: this.categorizeSubscription(originalName),
-            status: 'active',
-            source: 'plaid',
-            transactionCount: transactions.length,
-            confidence: Math.min(0.95, subscriptionScore / 100), // Convert score to confidence percentage
-            subscriptionScore: subscriptionScore,
-            avgInterval: avgInterval,
-            amountConsistency: amountConsistency,
-            timingConsistency: timingConsistency,
-            logo: null, // Will be populated in frontend
-            cleanName: null, // Will be populated in frontend
-            domainName: null // Will be populated in frontend
-          });
-
-          console.log(`✅ SUBSCRIPTION DETECTED: ${originalName} (${frequency}, $${avgAmount.toFixed(2)})`);
-        } else {
-          console.log(`❌ Not a subscription: ${originalName} (score: ${subscriptionScore.toFixed(1)})`);
-        }
-      });
-
-      console.log(`🎯 Identified ${potentialSubscriptions.length} potential subscriptions from ${outgoingTransactions.length} transactions`);
-
-      const subscriptions = potentialSubscriptions;
-
-      // Final timing summary
       const totalTime = ((Date.now() - startTime) / 1000).toFixed(1);
-      console.log(`✅ Subscription analysis complete! Found ${subscriptions.length} subscriptions in ${totalTime}s total`);
-
-      if (subscriptions.length > 0) {
-        console.log(`📈 Top subscriptions found:`, subscriptions.slice(0, 3).map(s => ({ name: s.name, amount: s.amount, frequency: s.frequency })));
-      }
+      console.log(`✅ Bucket-based analysis complete! Found ${subscriptions.length} subscriptions in ${totalTime}s`);
 
       return subscriptions.sort((a, b) => b.amount - a.amount);
     } catch (error) {
       console.error('Error analyzing subscriptions:', error);
       throw new Error('Failed to analyze subscriptions');
     }
+  }
+
+  // NEW: Bucket-based subscription detection algorithm
+  filterForRecurringPayments(transactions, today) {
+    const CUTOFF_DATE = 65;
+    const DATE_GRACE_PERIOD = [28, 29, 30, 31, 32, 33];
+    const PRICE_CUTOFF_THRESHOLD = 0.1;
+
+    console.log(`🔍 Starting bucket-based filtering with ${transactions.length} transactions`);
+
+    // Helper functions
+    const condenseTransaction = (transaction) => ({
+      _id: this.generateId(),
+      transaction_id: transaction.transaction_id,
+      amount: Math.abs(transaction.amount) * 100, // Convert to cents
+      name: transaction.name || '',
+      date: transaction.date,
+      merchantName: transaction.merchant_name || transaction.name || ''
+    });
+
+    const calculateOffset = (transaction) => {
+      const paymentDate = new Date(transaction.date);
+      const todayDate = new Date(today);
+      return Math.floor((todayDate - paymentDate) / (1000 * 60 * 60 * 24));
+    };
+
+    // Filter outgoing transactions and condense
+    const outgoingTransactions = transactions
+      .filter(t => t.amount > 0 && !t.pending) // Positive = outgoing in Plaid
+      .map(condenseTransaction);
+
+    console.log(`💰 Filtered to ${outgoingTransactions.length} outgoing transactions`);
+
+    // Create buckets for 65 days
+    const buckets = Array.from({ length: CUTOFF_DATE }, () => ({
+      transactions: [],
+      potentialRelatedTransactions: []
+    }));
+
+    // Remove duplicates by transaction_id
+    const uniqueTransactions = this.findUniqueTransactions(outgoingTransactions);
+    console.log(`📋 Found ${uniqueTransactions.length} unique transactions`);
+
+    // Populate buckets
+    uniqueTransactions.forEach(transaction => {
+      const offset = calculateOffset(transaction);
+
+      if (offset >= CUTOFF_DATE) return; // Too old
+
+      buckets[offset].transactions.push(transaction.transaction_id);
+
+      // Add to potential related buckets (28-33 days ago)
+      DATE_GRACE_PERIOD.forEach(graceDays => {
+        const index = offset - graceDays;
+        if (index >= 0) {
+          buckets[index].potentialRelatedTransactions.push(transaction.transaction_id);
+        }
+      });
+    });
+
+    // Create transaction map for fast lookup
+    const transactionsMap = {};
+    uniqueTransactions.forEach(t => {
+      transactionsMap[t.transaction_id] = t;
+    });
+
+    // Find matches
+    const allMatches = [];
+    buckets.forEach(bucket => {
+      const currentTransactions = bucket.transactions.map(id => transactionsMap[id]);
+      const potentialTransactions = bucket.potentialRelatedTransactions.map(id => transactionsMap[id]);
+
+      const matches = this.comparePotentialRelatedTransactions(currentTransactions, potentialTransactions);
+      allMatches.push(...matches.filter(match => match));
+    });
+
+    console.log(`🔗 Found ${allMatches.length} transaction matches`);
+
+    // Link matches into subscription chains
+    const linkedMatches = this.linkMatches(allMatches);
+    console.log(`⛓️  Created ${linkedMatches.length} subscription chains`);
+
+    // Convert to subscription format
+    const subscriptions = linkedMatches.map(match => this.createSubscription(match));
+
+    return subscriptions;
+  }
+
+  // Helper method to generate IDs
+  generateId() {
+    return Math.random().toString(36).substring(2, 11);
+  }
+
+  // Remove duplicate transactions
+  findUniqueTransactions(transactions) {
+    const seen = new Set();
+    return transactions.filter(transaction => {
+      if (seen.has(transaction.transaction_id)) return false;
+
+      // Basic filtering
+      if (transaction.amount <= 0) return false;
+
+      seen.add(transaction.transaction_id);
+      return true;
+    });
+  }
+
+  // Geometric price comparison (10% tolerance)
+  comparePriceDifferenceThreshold(a, b) {
+    const geometricAvg = Math.sqrt(a * b);
+    const min = Math.min(a, b);
+    return 1 - min / geometricAvg <= 0.1; // 10% tolerance
+  }
+
+  // Character-based name similarity
+  compareNameSimilarity(nameA, nameB) {
+    const aNormalized = nameA.toLowerCase().trim();
+    const bNormalized = nameB.toLowerCase().trim();
+
+    const minLength = Math.min(aNormalized.length, bNormalized.length);
+    if (minLength <= 3) return aNormalized === bNormalized;
+
+    // Find divergence point
+    let stoppingIndex = 0;
+    for (let i = 0; i < minLength; i++) {
+      if (aNormalized[i] !== bNormalized[i]) break;
+      stoppingIndex = i;
+    }
+
+    // Need at least 3 matching characters for longer names
+    return stoppingIndex >= 3;
+  }
+
+  // Compare current transactions with potential matches
+  comparePotentialRelatedTransactions(currentTransactions, potentialTransactions) {
+    return currentTransactions.map(current => {
+      const matches = potentialTransactions.filter(potential => {
+        // Price similarity check
+        if (!this.comparePriceDifferenceThreshold(current.amount, potential.amount)) {
+          return false;
+        }
+
+        // Name similarity check
+        if (!this.compareNameSimilarity(current.name, potential.name)) {
+          return false;
+        }
+
+        return true;
+      });
+
+      if (matches.length === 0) return null;
+
+      // If multiple matches, pick the best one (for now, just the first)
+      return {
+        current: current,
+        related: matches[0]
+      };
+    });
+  }
+
+  // Link matches into chains
+  linkMatches(matches) {
+    const chains = [];
+    const processed = new Set();
+
+    matches.forEach(match => {
+      if (processed.has(match.current.transaction_id)) return;
+
+      const chain = {
+        current: match.current,
+        related: [match.related]
+      };
+
+      processed.add(match.current.transaction_id);
+      processed.add(match.related.transaction_id);
+
+      chains.push(chain);
+    });
+
+    return chains;
+  }
+
+  // Convert match chain to subscription object
+  createSubscription(matchChain) {
+    const current = matchChain.current;
+    const related = matchChain.related;
+
+    // Calculate average amount
+    const allAmounts = [current.amount, ...related.map(r => r.amount)];
+    const avgAmount = allAmounts.reduce((sum, amt) => sum + amt, 0) / allAmounts.length;
+
+    // Determine frequency based on time gap
+    const currentDate = new Date(current.date);
+    const relatedDate = new Date(related[0].date);
+    const daysDiff = Math.abs((currentDate - relatedDate) / (1000 * 60 * 60 * 24));
+
+    let frequency = 'monthly';
+    if (daysDiff >= 25 && daysDiff <= 35) frequency = 'monthly';
+    else if (daysDiff >= 85 && daysDiff <= 95) frequency = 'quarterly';
+    else if (daysDiff >= 360 && daysDiff <= 370) frequency = 'annual';
+
+    return {
+      id: `bucket-${this.generateId()}`,
+      name: current.name,
+      merchantName: current.merchantName,
+      amount: avgAmount / 100, // Convert back to dollars
+      frequency: frequency,
+      nextCharge: this.calculateNextCharge([relatedDate, currentDate], daysDiff),
+      category: this.categorizeSubscription(current.name),
+      status: 'active',
+      source: 'plaid-bucket',
+      transactionCount: related.length + 1,
+      confidence: 0.8, // Default confidence for bucket matches
+      logo: null,
+      cleanName: null,
+      domainName: null
+    };
   }
 
   // Determine subscription frequency based on interval
