@@ -286,7 +286,7 @@ export class PlaidService {
       amount: Math.abs(transaction.amount) * 100, // Convert to cents
       name: transaction.name || '',
       date: transaction.date,
-      merchantName: transaction.merchant_name || transaction.name || ''
+      merchantName: transaction.merchantName || transaction.merchant_name || transaction.name || ''
     });
 
     const calculateOffset = (transaction) => {
@@ -471,14 +471,23 @@ export class PlaidService {
     else if (daysDiff >= 85 && daysDiff <= 95) frequency = 'quarterly';
     else if (daysDiff >= 360 && daysDiff <= 370) frequency = 'annual';
 
+    // Use merchant name if available, otherwise clean up the transaction name
+    const displayName = current.merchantName || this.cleanMerchantName(current.name);
+
+    console.log('🏷️  Debug merchant name:', {
+      merchantName: current.merchantName,
+      transactionName: current.name,
+      displayName: displayName
+    });
+
     return {
       id: `bucket-${this.generateId()}`,
-      name: current.name,
-      merchantName: current.merchantName,
+      name: displayName,
+      merchantName: displayName,
       amount: avgAmount / 100, // Convert back to dollars
       frequency: frequency,
       nextCharge: this.calculateNextCharge([relatedDate, currentDate], daysDiff),
-      category: this.categorizeSubscription(current.name),
+      category: this.categorizeSubscription(displayName),
       status: 'active',
       source: 'plaid-bucket',
       transactionCount: related.length + 1,
@@ -487,6 +496,40 @@ export class PlaidService {
       cleanName: null,
       domainName: null
     };
+  }
+
+  // Clean up merchant names for better display
+  cleanMerchantName(rawName) {
+    if (!rawName) return 'Unknown Merchant';
+
+    // Extract merchant name from common transaction patterns
+    let cleaned = rawName;
+
+    // Remove common ACH/transaction prefixes and IDs
+    cleaned = cleaned.replace(/^(ACH|CHECKCARD|DEBIT|CREDIT)\s+/i, '');
+    cleaned = cleaned.replace(/\s+DES:[^:]+/gi, ''); // Remove "DES:Premium" type stuff
+    cleaned = cleaned.replace(/\s+ID:[A-Z0-9-]+/gi, ''); // Remove "ID:ST-P6G0B6S4R6F0"
+    cleaned = cleaned.replace(/\s+INDN:[^:]+/gi, ''); // Remove "INDN:ROCKET MONEY INC"
+    cleaned = cleaned.replace(/\s+CO\s+ID:[^:]+/gi, ''); // Remove "CO ID:XXXXX48598"
+    cleaned = cleaned.replace(/\s+(CCD|PPD|WEB)$/gi, ''); // Remove transaction codes
+    cleaned = cleaned.replace(/\s+ON\s+\d{2}\/\d{2}$/gi, ''); // Remove "ON 08/01"
+
+    // Extract the main merchant part (usually at the beginning)
+    const parts = cleaned.split(/\s+/);
+    if (parts.length >= 2) {
+      // For names like "ROCKET MONEY", keep first two words
+      if (parts[0].length > 2 && parts[1].length > 2) {
+        cleaned = `${parts[0]} ${parts[1]}`;
+      }
+    }
+
+    // Capitalize properly
+    cleaned = cleaned.toLowerCase()
+      .split(' ')
+      .map(word => word.charAt(0).toUpperCase() + word.slice(1))
+      .join(' ');
+
+    return cleaned.trim() || 'Unknown Merchant';
   }
 
   // Determine subscription frequency based on interval
